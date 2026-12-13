@@ -1,0 +1,27 @@
+
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.env
+
+# AWS credentials
+.aws/
+*.pem
+
+# Database backups
+*.sql
+*.dump
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log

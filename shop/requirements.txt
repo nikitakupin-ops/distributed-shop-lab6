@@ -1,0 +1,6 @@
+Flask
+mysql-connector-python
+boto3
+requests
+python-dotenv
+gunicorn
