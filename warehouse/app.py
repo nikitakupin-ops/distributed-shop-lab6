@@ -1,3 +1,4 @@
+import time
 
 from flask import Flask, request, jsonify
 from database import get_connection
@@ -23,57 +24,70 @@ def prepare(tx_id):
     cursor = conn.cursor(dictionary=True)
 
     try:
-        conn.start_transaction()
+        for attempt in range(5):
+            try:
+                conn.start_transaction()
 
-        cursor.execute(
-            "SELECT * FROM warehouse_transactions WHERE tx_id = %s FOR UPDATE",
-            (tx_id,)
-        )
-        existing = cursor.fetchone()
+                cursor.execute(
+                    "SELECT * FROM warehouse_transactions WHERE tx_id = %s FOR UPDATE",
+                    (tx_id,)
+                )
+                existing = cursor.fetchone()
 
-        if existing:
-            conn.commit()
-            if existing["status"] in ("PREPARED", "COMMITTED"):
-                return jsonify({"vote": "YES", "status": existing["status"]})
-            return jsonify({"vote": "NO", "status": existing["status"]})
+                if existing:
+                    conn.commit()
+                    if existing["status"] in ("PREPARED", "COMMITTED"):
+                        return jsonify({"vote": "YES", "status": existing["status"]})
+                    return jsonify({"vote": "NO", "status": existing["status"]})
 
-        cursor.execute(
-            """
-            UPDATE inventory
-            SET quantity = quantity - %s
-            WHERE product_id = %s AND quantity >= %s
-            """,
-            (quantity, product_id, quantity)
-        )
+                cursor.execute(
+                    """
+                    UPDATE inventory
+                    SET quantity = quantity - %s
+                    WHERE product_id = %s AND quantity >= %s
+                    """,
+                    (quantity, product_id, quantity)
+                )
 
-        if cursor.rowcount != 1:
-            cursor.execute(
-                """
-                INSERT INTO warehouse_transactions
-                (tx_id, product_id, quantity, status)
-                VALUES (%s, %s, %s, 'REJECTED')
-                """,
-                (tx_id, product_id, quantity)
-            )
-            conn.commit()
-            return jsonify({"vote": "NO", "message": "Недостатньо товару"})
+                if cursor.rowcount != 1:
+                    cursor.execute(
+                        """
+                        INSERT INTO warehouse_transactions
+                        (tx_id, product_id, quantity, status)
+                        VALUES (%s, %s, %s, 'REJECTED')
+                        """,
+                        (tx_id, product_id, quantity)
+                    )
+                    conn.commit()
+                    return jsonify({"vote": "NO", "message": "Недостатньо товару"})
 
-        cursor.execute(
-            """
-            INSERT INTO warehouse_transactions
-            (tx_id, product_id, quantity, status)
-            VALUES (%s, %s, %s, 'PREPARED')
-            """,
-            (tx_id, product_id, quantity)
-        )
+                cursor.execute(
+                    """
+                    INSERT INTO warehouse_transactions
+                    (tx_id, product_id, quantity, status)
+                    VALUES (%s, %s, %s, 'PREPARED')
+                    """,
+                    (tx_id, product_id, quantity)
+                )
 
-        conn.commit()
-        return jsonify({"vote": "YES", "status": "PREPARED"})
+                conn.commit()
+                return jsonify({"vote": "YES", "status": "PREPARED"})
 
-    except Exception:
-        conn.rollback()
-        app.logger.exception("Помилка підготовки транзакції складу")
-        return jsonify({"vote": "NO", "message": "Помилка складу"}), 500
+            except Exception as exc:
+                conn.rollback()
+
+                error_code = getattr(exc, "errno", None)
+
+                if error_code in (1213, 1205) and attempt < 4:
+                    app.logger.warning(
+                        "Конфлікт блокування, повторна спроба %s/5",
+                        attempt + 2
+                    )
+                    time.sleep(0.2 * (attempt + 1))
+                    continue
+
+                app.logger.exception("Помилка підготовки транзакції складу")
+                return jsonify({"vote": "NO", "message": "Помилка складу"}), 500
 
     finally:
         cursor.close()
