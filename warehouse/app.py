@@ -201,5 +201,131 @@ def get_transaction(tx_id):
         conn.close()
 
 
+@app.route("/level1/reserve", methods=["POST"])
+def level1_reserve():
+    data = request.get_json(silent=True) or {}
+    tx_id = data.get("tx_id")
+    product_id = data.get("product_id", "p1")
+    quantity = int(data.get("quantity", 1))
+
+    if not tx_id or quantity <= 0:
+        return jsonify({"status": "INVALID"}), 400
+
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        conn.start_transaction()
+
+        cursor.execute(
+            "SELECT * FROM warehouse_transactions WHERE tx_id = %s FOR UPDATE",
+            (tx_id,)
+        )
+        existing = cursor.fetchone()
+
+        if existing:
+            conn.commit()
+            if existing["status"] == "L1_RESERVED":
+                return jsonify({"status": "RESERVED"})
+            return jsonify({"status": existing["status"]}), 409
+
+        cursor.execute(
+            """
+            UPDATE inventory
+            SET quantity = quantity - %s
+            WHERE product_id = %s AND quantity >= %s
+            """,
+            (quantity, product_id, quantity)
+        )
+
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return jsonify({"status": "REJECTED"}), 409
+
+        cursor.execute(
+            """
+            INSERT INTO warehouse_transactions
+            (tx_id, product_id, quantity, status)
+            VALUES (%s, %s, %s, 'L1_RESERVED')
+            """,
+            (tx_id, product_id, quantity)
+        )
+
+        conn.commit()
+        return jsonify({"status": "RESERVED"})
+
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Помилка резервування Level 1")
+        return jsonify({"status": "ERROR"}), 500
+
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@app.route("/level1/release", methods=["POST"])
+def level1_release():
+    data = request.get_json(silent=True) or {}
+    tx_id = data.get("tx_id")
+
+    if not tx_id:
+        return jsonify({"status": "INVALID"}), 400
+
+    conn = get_connection()
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        conn.start_transaction()
+
+        cursor.execute(
+            "SELECT * FROM warehouse_transactions WHERE tx_id = %s FOR UPDATE",
+            (tx_id,)
+        )
+        row = cursor.fetchone()
+
+        if not row:
+            conn.rollback()
+            return jsonify({"status": "NOT_FOUND"}), 404
+
+        if row["status"] == "L1_RELEASED":
+            conn.commit()
+            return jsonify({"status": "RELEASED"})
+
+        if row["status"] != "L1_RESERVED":
+            conn.rollback()
+            return jsonify({"status": row["status"]}), 409
+
+        cursor.execute(
+            """
+            UPDATE inventory
+            SET quantity = quantity + %s
+            WHERE product_id = %s
+            """,
+            (row["quantity"], row["product_id"])
+        )
+
+        cursor.execute(
+            """
+            UPDATE warehouse_transactions
+            SET status = 'L1_RELEASED'
+            WHERE tx_id = %s
+            """,
+            (tx_id,)
+        )
+
+        conn.commit()
+        return jsonify({"status": "RELEASED"})
+
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Помилка повернення товару Level 1")
+        return jsonify({"status": "ERROR"}), 500
+
+    finally:
+        cursor.close()
+        conn.close()
+
+
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=8081, debug=False)
