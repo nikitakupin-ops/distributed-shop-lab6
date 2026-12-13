@@ -597,6 +597,227 @@ def create_order():
     }), http_status
 
 
+@app.route("/level1/orders", methods=["POST"])
+def create_level1_order():
+    data = request.get_json(silent=True) or {}
+
+    user_id = data.get("user_id")
+    product_id = data.get("product_id", "p1")
+
+    try:
+        quantity = int(data.get("quantity", 1))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Некоректна кількість товару"}), 400
+
+    if not user_id or quantity <= 0:
+        return jsonify({"error": "Некоректні дані замовлення"}), 400
+
+    amount = PRICE * quantity
+    order_id = str(uuid.uuid4())
+    tx_id = str(uuid.uuid4())
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    try:
+        cursor.execute(
+            """
+            INSERT INTO orders
+            (order_id, tx_id, user_id, product_id, quantity,
+             total_amount, status)
+            VALUES (%s, %s, %s, %s, %s, %s, 'PROCESSING')
+            """,
+            (order_id, tx_id, user_id, product_id,
+             quantity, amount)
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        app.logger.exception("Помилка створення замовлення Level 1")
+        return jsonify({"error": "Не вдалося створити замовлення"}), 500
+    finally:
+        cursor.close()
+        conn.close()
+
+    warehouse_ok = False
+    bank_ok = False
+    compensation_errors = []
+
+    def update_order(status, error_message=None):
+        connection = get_connection()
+        db_cursor = connection.cursor()
+        try:
+            db_cursor.execute(
+                """
+                UPDATE orders
+                SET status = %s, error_message = %s
+                WHERE order_id = %s
+                """,
+                (status, error_message, order_id)
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            db_cursor.close()
+            connection.close()
+
+    def release_warehouse():
+        try:
+            response = requests.post(
+                f"{WAREHOUSE_URL}/level1/release",
+                json={"tx_id": tx_id},
+                timeout=TIMEOUT
+            )
+            if response.status_code != 200:
+                compensation_errors.append(
+                    "Warehouse release: " + response.text[:200]
+                )
+        except Exception as error:
+            compensation_errors.append(
+                "Warehouse release: " + str(error)
+            )
+
+    def refund_bank():
+        try:
+            response = requests.post(
+                f"{BANK_URL}/level1/refund",
+                json={"tx_id": tx_id},
+                timeout=TIMEOUT
+            )
+            if response.status_code != 200:
+                compensation_errors.append(
+                    "Bank refund: " + response.text[:200]
+                )
+        except Exception as error:
+            compensation_errors.append(
+                "Bank refund: " + str(error)
+            )
+
+    try:
+        warehouse_response = requests.post(
+            f"{WAREHOUSE_URL}/level1/reserve",
+            json={
+                "tx_id": tx_id,
+                "product_id": product_id,
+                "quantity": quantity
+            },
+            timeout=TIMEOUT
+        )
+
+        if warehouse_response.status_code != 200:
+            update_order(
+                "REJECTED",
+                "Warehouse відхилив резервування"
+            )
+            return jsonify({
+                "order_id": order_id,
+                "tx_id": tx_id,
+                "status": "REJECTED",
+                "reason": "Недостатньо товару"
+            }), 409
+
+        warehouse_ok = True
+
+        try:
+            bank_response = requests.post(
+                f"{BANK_URL}/level1/charge",
+                json={
+                    "tx_id": tx_id,
+                    "user_id": user_id,
+                    "amount": amount
+                },
+                timeout=TIMEOUT
+            )
+            bank_ok = bank_response.status_code == 200
+
+        except requests.RequestException:
+            bank_response = None
+
+        if not bank_ok:
+            # Перевіряємо, чи Bank встиг списати кошти.
+            try:
+                status_response = requests.get(
+                    f"{BANK_URL}/level1/tx/{tx_id}",
+                    timeout=TIMEOUT
+                )
+                if status_response.status_code == 200:
+                    bank_status = status_response.json().get("status")
+                    bank_ok = bank_status == "L1_CHARGED"
+            except requests.RequestException:
+                bank_status = "UNKNOWN"
+
+        if not bank_ok:
+            release_warehouse()
+            update_order(
+                "REJECTED",
+                "Bank відхилив оплату або не підтвердив списання"
+            )
+            return jsonify({
+                "order_id": order_id,
+                "tx_id": tx_id,
+                "status": "REJECTED",
+                "reason": "Оплату не підтверджено",
+                "compensation_errors": compensation_errors
+            }), 402
+
+        # Спочатку створюємо чек, потім остаточно підтверджуємо замовлення.
+        order = {
+            "order_id": order_id,
+            "tx_id": tx_id,
+            "user_id": user_id,
+            "product_id": product_id,
+            "quantity": quantity,
+            "total_amount": amount
+        }
+
+        receipt_result = save_receipt(order)
+
+        if receipt_result["receipt_error"]:
+            raise RuntimeError(
+                "Помилка створення чека: "
+                + receipt_result["receipt_error"]
+            )
+
+        update_order("CONFIRMED")
+        return jsonify({
+            "order_id": order_id,
+            "tx_id": tx_id,
+            "status": "CONFIRMED",
+            "decision": "SEQUENTIAL",
+            "warehouse_status": "RESERVED",
+            "bank_status": "CHARGED",
+            "receipt_url": receipt_result["receipt_url"]
+        }), 201
+
+    except Exception as error:
+        app.logger.exception("Помилка обробки замовлення Level 1")
+
+        if bank_ok:
+            refund_bank()
+
+        if warehouse_ok:
+            release_warehouse()
+
+        try:
+            update_order(
+                "REJECTED",
+                (str(error)[:300] + "; " +
+                 "; ".join(compensation_errors))[:500]
+            )
+        except Exception:
+            app.logger.exception("Не вдалося оновити статус замовлення")
+
+        return jsonify({
+            "order_id": order_id,
+            "tx_id": tx_id,
+            "status": "REJECTED",
+            "error": str(error),
+            "compensation_errors": compensation_errors
+        }), 500
+
+
 @app.route("/orders/<order_id>", methods=["GET"])
 def get_order(order_id):
     conn = get_connection()
